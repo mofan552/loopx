@@ -930,6 +930,7 @@ def run_codex_cli_host(
     timeout_seconds: float | None = None,
     goal_admission: FirstPartyHostGoalAdmission | None = None,
     registry_path: Path | None = None,
+    on_heartbeat: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     assert_turn_host_request_version(request)
     if sandbox not in CODEX_CLI_SANDBOXES:
@@ -1093,15 +1094,17 @@ def run_codex_cli_host(
         events = HostOutputLines(observe_event)
         diagnostics = HostOutputLines(observe_stderr)
         def check_running() -> None:
-            assert admission is not None
-            admission.require_running(operation="codex_cli_host_continue")
+            if admission is not None:
+                admission.require_running(operation="codex_cli_host_continue")
+            if on_heartbeat is not None:
+                on_heartbeat()
 
         with capture_codex_input_source(project, input_text, lineage["goal_id"], observed_session):
             observed = _run_codex_exec(
                 command, project=project, input_text=input_text, timeout_seconds=timeout_seconds,
                 on_stdout=events.feed, on_stderr=diagnostics.feed,
                 launch_guard=lambda: launch_scope("codex_cli_host_launch"),
-                check_running=check_running if admission is not None else None,
+                check_running=check_running if (admission is not None or on_heartbeat is not None) else None,
             )
             events.finish()
             diagnostics.finish()

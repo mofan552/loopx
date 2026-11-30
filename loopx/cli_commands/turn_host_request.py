@@ -100,8 +100,25 @@ def build_codex_cli_host_runner(
     goal_admission: FirstPartyHostGoalAdmission | None,
     current_launch_decision: Callable[[Path], Mapping[str, Any]],
     run_codex_cli_host: Callable[..., dict[str, Any]],
+    execution_context: Mapping[str, Any] | None = None,
+    on_lease_renewed: Callable[[int], None] | None = None,
 ) -> Callable[[Mapping[str, Any]], dict[str, Any]]:
     """Bind the existing Codex adapter; resolve options/admission only at launch."""
+    from ..control_plane.turn_driver.turn_lease_renewal import build_turn_lease_maintainer
+
+    lease_ctx = execution_context or {}
+    lease_maintainer = build_turn_lease_maintainer(
+        execute=bool(getattr(args, "execute", False)),
+        registry_path=registry_path,
+        runtime_root=runtime_root,
+        goal_id=args.goal_id,
+        todo_id=(lease_ctx.get("selected_todo") or {}).get("todo_id") if isinstance(lease_ctx.get("selected_todo"), Mapping) else None,
+        agent_id=args.agent_id,
+        lease_epoch=lease_ctx.get("task_lease_epoch"),
+        lease_proof=lease_ctx.get("task_lease_proof"),
+        on_renewed=on_lease_renewed,
+    )
+
     def run_built_in_host(
         request: Mapping[str, Any],
     ) -> dict[str, Any]:
@@ -121,25 +138,36 @@ def build_codex_cli_host_runner(
                 planned_goal_ref=goal_ref, agent_id=args.agent_id,
             )
         ).with_launch_decision(current_launch_decision)
-        if getattr(args, "codex_operation_tools", False):
-            from ..control_plane.turn_driver.codex_operation_host import (
-                run_codex_operation_host,
-            )
+        if lease_maintainer is not None:
+            lease_maintainer.maintain(force=True)
+        try:
+            if getattr(args, "codex_operation_tools", False):
+                from ..control_plane.turn_driver.codex_operation_host import (
+                    run_codex_operation_host,
+                )
 
-            return run_codex_operation_host(
-                request,
-                registry_path=registry_path,
-                confirmed_operation_id=getattr(
-                    args, "codex_confirmed_operation_id", None
-                ),
-                source_route=getattr(
-                    args, "codex_operation_source_route_json", None
-                ),
-                operation_request_file=(Path(args.operation_request_file)
-                    if getattr(args, "operation_request_file", None) else None),
-                operation_request_sha256=getattr(args, "operation_request_sha256", None),
-                **options,
+                return run_codex_operation_host(
+                    request,
+                    registry_path=registry_path,
+                    confirmed_operation_id=getattr(
+                        args, "codex_confirmed_operation_id", None
+                    ),
+                    source_route=getattr(
+                        args, "codex_operation_source_route_json", None
+                    ),
+                    operation_request_file=(Path(args.operation_request_file)
+                        if getattr(args, "operation_request_file", None) else None),
+                    operation_request_sha256=getattr(args, "operation_request_sha256", None),
+                    **options,
+                )
+            cli_options = (
+                {**options, "on_heartbeat": lease_maintainer.maintain}
+                if lease_maintainer is not None
+                else options
             )
-        return run_codex_cli_host(request, registry_path=registry_path, **options)
+            return run_codex_cli_host(request, registry_path=registry_path, **cli_options)
+        finally:
+            if lease_maintainer is not None:
+                lease_maintainer.maintain(force=True)
 
     return run_built_in_host

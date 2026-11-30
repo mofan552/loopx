@@ -134,12 +134,18 @@ def execute_turn_run_once(
                 if native_completion_lease_resolver is not None:
                     cached_completion_lease = dict(native_completion_lease_resolver())
                 else:
-                    proof = execution_context.get("task_lease_proof") or {}
+                    proof = task_lease_proof or {}
                     cached_completion_lease = {
                         "task_lease_idempotency_key": proof.get("idempotency_key"),
                         "task_lease_expected_version": proof.get("expected_version"),
                     }
             return dict(cached_completion_lease)
+
+        def on_lease_renewed(new_version: int) -> None:
+            nonlocal cached_completion_lease, task_lease_proof
+            if isinstance(task_lease_proof, Mapping):
+                task_lease_proof = {**task_lease_proof, "expected_version": new_version}
+            cached_completion_lease = None
 
         def rebind_resumed_settlement_lease() -> None:
             nonlocal task_lease_proof, task_lease_epoch, rebound_lease_active
@@ -798,12 +804,10 @@ def execute_turn_run_once(
             session_binding_resolver = native_session_binding_resolver
         elif args.host == "codex-cli":
             host_runner = build_codex_cli_host_runner(
-                args, runtime_root=runtime_root, project=project,
-                registry_path=registry_path, goal_ref=goal_ref,
-                goal_admission=goal_admission,
-                current_launch_decision=current_launch_decision,
-                run_codex_cli_host=run_codex_cli_host,
-            )
+                args, runtime_root=runtime_root, project=project, registry_path=registry_path,
+                goal_ref=goal_ref, goal_admission=goal_admission, current_launch_decision=current_launch_decision,
+                run_codex_cli_host=run_codex_cli_host, execution_context=execution_context,
+                on_lease_renewed=on_lease_renewed)
 
             def resolve_built_in_session_binding(
                 turn_envelope: Mapping[str, Any],
@@ -826,11 +830,8 @@ def execute_turn_run_once(
                 )
 
                 def resolve_dsh_operation_session(envelope: Mapping[str, Any]) -> dict[str, str] | None:
-                    return codex_cli_session_binding(
-                        runtime_root, goal_admission=goal_admission, host="dsh",
-                        **({"work_contract": payload["work_contract"]} if "work_contract" in payload
-                           else {"turn_envelope": envelope}),
-                    )
+                    scope = {"work_contract": payload["work_contract"]} if "work_contract" in payload else {"turn_envelope": envelope}
+                    return codex_cli_session_binding(runtime_root, goal_admission=goal_admission, host="dsh", **scope)
 
                 session_binding_resolver = resolve_dsh_operation_session
             else:
@@ -865,25 +866,14 @@ def execute_turn_run_once(
 
         def bind_heartbeat_settlement_receipt() -> None:
             replan_packet = execution_context["replan_action_packet"]
-            capability_guard = (
-                replan_packet.get("capability_guard")
-                if isinstance(replan_packet, Mapping)
-                else None
-            )
+            capability_guard = replan_packet.get("capability_guard") if isinstance(replan_packet, Mapping) else None
+            has_subject = bool(settlement_identity.replan_obligation_id or settlement_identity.request_subject is not None)
+            spend_source = quota_spend_source_for_execution_context(payload.get("scheduler_execution_context")) if has_subject else None
             ensure_turn_heartbeat_settlement_receipt(
-                runtime_root,
-                settlement_identity,
-                semantic_replan_guard_scoped=replan_guard_scoped,
-                semantic_replan_obligation_id=replan_obligation_id,
-                semantic_replan_capability_guard=capability_guard,
-                quota_spend_source=(
-                    quota_spend_source_for_execution_context(payload.get("scheduler_execution_context"))
-                    if settlement_identity.replan_obligation_id or settlement_identity.request_subject is not None
-                    else None
-                ),
-                goal_ref=goal_ref,
-                task_lease_proof=task_lease_proof,
-                task_lease_epoch=task_lease_epoch,
+                runtime_root, settlement_identity,
+                semantic_replan_guard_scoped=replan_guard_scoped, semantic_replan_obligation_id=replan_obligation_id,
+                semantic_replan_capability_guard=capability_guard, quota_spend_source=spend_source,
+                goal_ref=goal_ref, task_lease_proof=task_lease_proof, task_lease_epoch=task_lease_epoch,
             )
 
         def on_managed_start_admitted() -> None:
