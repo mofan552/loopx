@@ -140,6 +140,11 @@ def build_codex_cli_host_runner(
         ).with_launch_decision(current_launch_decision)
         if lease_maintainer is not None:
             lease_maintainer.maintain(force=True)
+        host_options = (
+            {**options, "on_heartbeat": lease_maintainer.maintain}
+            if lease_maintainer is not None
+            else options
+        )
         try:
             if getattr(args, "codex_operation_tools", False):
                 from ..control_plane.turn_driver.codex_operation_host import (
@@ -158,14 +163,9 @@ def build_codex_cli_host_runner(
                     operation_request_file=(Path(args.operation_request_file)
                         if getattr(args, "operation_request_file", None) else None),
                     operation_request_sha256=getattr(args, "operation_request_sha256", None),
-                    **options,
+                    **host_options,
                 )
-            cli_options = (
-                {**options, "on_heartbeat": lease_maintainer.maintain}
-                if lease_maintainer is not None
-                else options
-            )
-            return run_codex_cli_host(request, registry_path=registry_path, **cli_options)
+            return run_codex_cli_host(request, registry_path=registry_path, **host_options)
         finally:
             if lease_maintainer is not None:
                 lease_maintainer.maintain(force=True)
