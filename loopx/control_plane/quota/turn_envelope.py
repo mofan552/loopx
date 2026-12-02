@@ -773,6 +773,8 @@ def build_semantic_unit_fold_swap(
     quiescent_boundary: bool = True,
     failure_facts: list[str] | tuple[str, ...] = (),
     open_obligations: list[str] | tuple[str, ...] = (),
+    goal_id: str | None = None,
+    verifier_gate: Mapping[str, Any] | bool | None = None,
 ) -> dict[str, Any]:
     """Evaluate a receipt-gated Todo-unit suffix fold swap or fail closed to KeepRaw via TS."""
     payload: dict[str, Any] = {
@@ -803,6 +805,10 @@ def build_semantic_unit_fold_swap(
         payload["cold_prefill_amortization_tokens"] = cold_prefill_amortization_tokens
     if tokenizer_encoding is not None:
         payload["tokenizer_encoding"] = tokenizer_encoding
+    if goal_id is not None:
+        payload["goal_id"] = goal_id
+    if verifier_gate is not None:
+        payload["verifier_gate"] = dict(verifier_gate) if isinstance(verifier_gate, Mapping) else verifier_gate
     return _turn_envelope_result("semantic_unit_fold_swap", **payload)
 
 
@@ -878,3 +884,20 @@ def adjudicate_context_strategy_adoption(
     if next_context_epoch is not None:
         payload["next_context_epoch"] = next_context_epoch
     return _turn_envelope_result("context_strategy_adjudicate", **payload)
+
+
+def normalize_external_verifier_scope_receipt(
+    *,
+    identity: Mapping[str, Any],
+    provider_result: Mapping[str, Any],
+    evidence_refs: Mapping[str, Any],
+    falsification_refs: list[str] | tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Normalize an external Domain Operator verdict into a VerifiedScopeIdentity-bound receipt via TS."""
+    return _turn_envelope_result(
+        "verifier_scope_receipt_normalize",
+        identity=dict(identity),
+        provider_result=dict(provider_result),
+        evidence_refs=dict(evidence_refs),
+        falsification_refs=list(falsification_refs),
+    )

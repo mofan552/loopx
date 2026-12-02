@@ -10,6 +10,7 @@ import {
   requireJsonObject,
   requireNonEmptyString,
 } from "../runtime_decode.ts";
+import { evaluateSemanticUnitVerifierGate } from "../turn_driver/verifier_hook_contract.ts";
 
 export const STAGE_THEN_SWAP_POLICY_SCHEMA_VERSION = "loopx_stage_then_swap_policy_v0";
 export const EPOCH_PREFETCH_RECEIPT_SCHEMA_VERSION = "loopx_epoch_prefetch_receipt_v0";
@@ -1385,6 +1386,13 @@ function buildSemanticUnitReceiptText(params: {
     `failure_facts: ${JSON.stringify(mu.failure_facts)}`,
     `open_obligations: ${JSON.stringify(mu.open_obligations)}`,
   ];
+  const verifierGate = jsonObject(mu.verifier_gate);
+  if (verifierGate !== null && typeof verifierGate.receipt_ref === "string") {
+    lines.push(
+      `verifier_receipt_ref: ${verifierGate.receipt_ref}`,
+      `verifier_summary_ref: ${String(verifierGate.summary_ref ?? "")}`,
+    );
+  }
   if (params.obsOutput !== null && params.obsOutput.length > 0) {
     lines.push("--- obs_next_cmd ---", params.obsOutput);
   }
@@ -1528,6 +1536,16 @@ export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
       : null;
 
   const obsCheck = normalizeObsNextCommand(rawRequest.obs_next_cmd);
+  const resolvedGoalId =
+    anchor && typeof anchor.goal_id === "string" && anchor.goal_id.trim().length > 0
+      ? anchor.goal_id.trim()
+      : optionalNonEmptyString(rawRequest.goal_id, "goal_id");
+  const verifierGate = evaluateSemanticUnitVerifierGate(rawRequest.verifier_gate, {
+    todo_id,
+    context_epoch,
+    goal_id: resolvedGoalId,
+    has_open_obligations: receiptOpenObligations.length > 0,
+  });
 
   let fallbackReason: string | null = null;
   if (!quiescentBoundary) fallbackReason = "non_quiescent_boundary";
@@ -1553,7 +1571,9 @@ export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
   else if (receiptSha === null) fallbackReason = "invalid_completion_sha256";
   else if (sourceRefInvalid || sourceRef === null) fallbackReason = "missing_source_ref";
   else if (receiptExitCode === null || receiptExitCode !== 0) fallbackReason = "command_error";
-  else if (obsCheck !== null && !obsCheck.ok) fallbackReason = obsCheck.reason;
+  else if (verifierGate.enabled && !verifierGate.passed) {
+    fallbackReason = verifierGate.fallback_reason ?? "verifier_gate_keep_raw";
+  } else if (obsCheck !== null && !obsCheck.ok) fallbackReason = obsCheck.reason;
 
   const anchorStep = anchor ? (anchor.anchor_step_index as number) : 0;
   const anchorSurfaceSeq = anchor ? ((anchor.anchor_surface_seq as number | null) ?? null) : null;
@@ -1582,6 +1602,9 @@ export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
           failure_facts: receiptFailureFacts,
           open_obligations: receiptOpenObligations,
           source_ref: sourceRef,
+          ...(verifierGate.enabled && verifierGate.outcome !== null
+            ? { verifier_gate: verifierGate.outcome }
+            : {}),
         }
       : null;
 
@@ -1652,6 +1675,9 @@ export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
       round_trips_saved: 0,
       bytes_saved: 0,
       ...tokenReceiptFields,
+      ...(verifierGate.enabled && verifierGate.outcome !== null
+        ? { verifier_gate: verifierGate.outcome }
+        : {}),
       error_observation: `Semantic-unit fold rolled back atomically to KeepRaw (${fallbackReason}).`,
     };
     return {
@@ -1697,6 +1723,9 @@ export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
     round_trips_saved: obsCheck ? 1 : 0,
     bytes_saved: bytesSaved,
     ...tokenReceiptFields,
+    ...(verifierGate.enabled && verifierGate.outcome !== null
+      ? { verifier_gate: verifierGate.outcome }
+      : {}),
     error_observation: null,
   };
   return {

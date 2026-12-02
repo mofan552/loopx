@@ -1463,3 +1463,248 @@ def test_run_loopx_turn_once_constrains_fold_to_covered_turn1_records_across_pro
     assert sub_seen2[0]["semantic_unit_fold"]["operator"] == "KeepRaw"
     assert sub_seen2[0]["semantic_unit_fold"]["fallback_reason"] == "source_digest_mismatch"
     assert sub_seen2[0]["exploratory_context"] == [late_a_item, {"todo_id": sub_todo2, "output": "B_KEEP"}, unbound_item]
+
+
+def _run_byoc_operator_subprocess(domain_state: dict[str, object], *, configured_store: str) -> dict[str, object]:
+    import os
+    import subprocess
+    import sys
+
+    operator_path = Path(__file__).resolve().parents[2] / "examples" / "byoc-domain-operator-template" / "loopx-byoc-operator"
+    env = {**os.environ, "LOOPX_BYOC_EXAMPLE_STORE_ID": configured_store}
+    req_json = json.dumps({"schema_version": "byoc_domain_operator_example_v0", "domain_state": domain_state})
+    completed = subprocess.run(
+        [sys.executable, str(operator_path)],
+        input=req_json,
+        text=True,
+        capture_output=True,
+        env=env,
+        check=True,
+    )
+    return json.loads(completed.stdout)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_verifier_gate_blocks_ordinary_receipt_and_accepts_real_byoc_domain_operator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """Verify S1 counterexample closure and real BYOC Domain Operator -> VerifiedScopeIdentity fold path."""
+    from loopx.control_plane.quota.turn_envelope import normalize_external_verifier_scope_receipt
+    from loopx.control_plane.turn_driver import semantic_unit_hook as hook_mod
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+
+    configured_store = "postgresql:0123456789abcdef0123456789abcdef"
+    private_order = "order-private-vt-88"
+    passed_provider = _run_byoc_operator_subprocess(
+        {"order": private_order, "requested": 4, "reserved": 10, "store_identity": configured_store},
+        configured_store=configured_store,
+    )
+    assert passed_provider["ok"] is True
+    assert passed_provider["accepted"] is True
+    candidate_sha = str(passed_provider["candidate_sha"])
+
+    failed_provider = _run_byoc_operator_subprocess(
+        {"order": private_order, "requested": 15, "reserved": 10, "store_identity": configured_store},
+        configured_store=configured_store,
+    )
+    assert failed_provider["ok"] is True
+    assert failed_provider["accepted"] is False
+    failed_sha = str(failed_provider["candidate_sha"])
+
+    acceptance_digest = "d" * 64
+    base_refs = {
+        "receipt_ref": "verifier:byoc:receipt:real1",
+        "oracle_evidence_ref": "verifier:byoc:oracle:real1",
+        "source_ref": "capture:byoc:raw:real1",
+        "summary_ref": "capture:byoc:summary:real1",
+        "counterexample_ref": "verifier:byoc:counterexample:real1",
+    }
+    passed_identity = {
+        "goal_id": "loopx-turn-fixture",
+        "todo_id": "todo_fixture0001",
+        "parent_epoch_ref": "epoch-vt-real-1",
+        "child_scope_ref": "scope:byoc:1",
+        "candidate_sha": candidate_sha,
+        "acceptance_digest": acceptance_digest,
+        "verifier_version": "loopx-byoc-operator-example:0.1.0",
+    }
+
+    # 1. Direct TS bridge normalization check (zero private DomainState leak).
+    norm_ok = normalize_external_verifier_scope_receipt(
+        identity=passed_identity,
+        provider_result=passed_provider,
+        evidence_refs=base_refs,
+    )
+    assert norm_ok["ok"] is True
+    assert norm_ok["verdict"] == "passed"
+    assert private_order not in json.dumps(norm_ok)
+    assert configured_store not in json.dumps(norm_ok)
+
+    # 2. S1 counterexample on real run_loopx_turn_once: ordinary completion_receipt (exit_code=0)
+    #    with verifier_gate={"enabled": True} and NO VerifierScopeReceipt must fail closed to KeepRaw
+    #    and must NOT spawn obs_next_cmd.
+    obs_spawns: list[list[str]] = []
+    orig_exec = hook_mod.run_bounded_prefetch_subprocess
+
+    def spy_exec(argv: list[str], *, timeout_ms: int, max_output_bytes: int, cwd: str | None = None) -> Mapping[str, object]:
+        obs_spawns.append(list(argv))
+        return orig_exec(argv, timeout_ms=timeout_ms, max_output_bytes=max_output_bytes, cwd=cwd)
+
+    monkeypatch.setattr(hook_mod, "run_bounded_prefetch_subprocess", spy_exec)
+
+    next_obs = tmp_path / f"vt-obs-{provider}.txt"
+    next_obs.write_text("VT_NEXT_OBS=verified\n", encoding="utf-8")
+    bloat_suffix = "verbose exploratory reasoning trace for verifier gate test " * 260
+    shared_prefix = {"goal_policy": "preserve Q across verified folds"}
+
+    proj_s1, rt_s1, reg_s1 = _write_live_fixture(tmp_path / f"s1-{provider}", provider=provider)
+    route_s1 = ["--registry", str(reg_s1), "--runtime-root", str(rt_s1)]
+    seen_s1: list[dict] = []
+    res_s1 = run_loopx_turn_once(
+        _plan_turn(route_s1, "turn-vt-s1-1"),
+        project=proj_s1,
+        runtime_root=rt_s1,
+        goal_id="loopx-turn-fixture",
+        timeout_seconds=10.0,
+        execute=True,
+        semantic_unit_fold={
+            "enabled": True,
+            "todo_id": "todo_fixture0001",
+            "context_epoch": "epoch-vt-real-1",
+            "parent_prefix": shared_prefix,
+            "exploratory_context": [{"todo_id": "todo_fixture0001", "step": 1, "output": bloat_suffix}],
+            "baseline_text": bloat_suffix,
+            "obs_next_cmd": {"command": ["cat", str(next_obs)], "max_output_bytes": 4096},
+            "verifier_gate": {"enabled": True},
+        },
+        **_completion_callbacks("todo_fixture0001", seen_s1, result_kind="validated_completion"),
+    )
+    assert res_s1["ok"] is True
+    assert res_s1["semantic_unit_fold"]["operator"] == "KeepRaw"
+    assert res_s1["semantic_unit_fold"]["fallback_reason"] == "missing_verifier_receipt"
+    assert obs_spawns == [], "S1 counterexample must not spawn obs_next_cmd when verifier receipt is absent"
+
+    # 3. Real failed BYOC allocation verdict rolls back to KeepRaw with counterexample_ref preserved.
+    proj_fail, rt_fail, reg_fail = _write_live_fixture(tmp_path / f"fail-{provider}", provider=provider)
+    route_fail = ["--registry", str(reg_fail), "--runtime-root", str(rt_fail)]
+    seen_fail: list[dict] = []
+    res_fail = run_loopx_turn_once(
+        _plan_turn(route_fail, "turn-vt-fail-1"),
+        project=proj_fail,
+        runtime_root=rt_fail,
+        goal_id="loopx-turn-fixture",
+        timeout_seconds=10.0,
+        execute=True,
+        semantic_unit_fold={
+            "enabled": True,
+            "todo_id": "todo_fixture0001",
+            "context_epoch": "epoch-vt-real-1",
+            "parent_prefix": shared_prefix,
+            "exploratory_context": [{"todo_id": "todo_fixture0001", "step": 1, "output": bloat_suffix}],
+            "baseline_text": bloat_suffix,
+            "verifier_gate": {
+                "enabled": True,
+                "identity": {**passed_identity, "candidate_sha": failed_sha},
+                "overlap": "low",
+                "open_obligations": False,
+                "evidence_refs": base_refs,
+                "external_provider_result": failed_provider,
+            },
+        },
+        **_completion_callbacks("todo_fixture0001", seen_fail, result_kind="validated_completion"),
+    )
+    assert res_fail["ok"] is True
+    assert res_fail["semantic_unit_fold"]["operator"] == "KeepRaw"
+    assert res_fail["semantic_unit_fold"]["fallback_reason"] == "verifier_verdict_failed"
+    assert res_fail["semantic_unit_fold"]["verifier_gate"]["counterexample_ref"] == base_refs["counterexample_ref"]
+    assert res_fail["semantic_unit_fold"]["verifier_gate"]["falsification_refs"] == ["check:allocation"]
+
+    # 4. Real passed BYOC allocation verdict commits FoldToReceipt and swaps Turn 2 cleanly with 0 private leak.
+    proj_ok, rt_ok, reg_ok = _write_live_fixture(tmp_path / f"ok-{provider}", provider=provider)
+    route_ok = ["--registry", str(reg_ok), "--runtime-root", str(rt_ok)]
+    seen_ok1: list[dict] = []
+    res_ok1 = run_loopx_turn_once(
+        _plan_turn(route_ok, "turn-vt-ok-1"),
+        project=proj_ok,
+        runtime_root=rt_ok,
+        goal_id="loopx-turn-fixture",
+        timeout_seconds=10.0,
+        execute=True,
+        semantic_unit_fold={
+            "enabled": True,
+            "todo_id": "todo_fixture0001",
+            "context_epoch": "epoch-vt-real-1",
+            "parent_prefix": shared_prefix,
+            "exploratory_context": [{"todo_id": "todo_fixture0001", "step": 1, "output": bloat_suffix}],
+            "baseline_text": bloat_suffix,
+            "obs_next_cmd": {"command": ["cat", str(next_obs)], "max_output_bytes": 4096},
+            "verifier_gate": {
+                "enabled": True,
+                "identity": passed_identity,
+                "overlap": "low",
+                "open_obligations": False,
+                "evidence_refs": base_refs,
+                "external_provider_result": passed_provider,
+            },
+        },
+        **_completion_callbacks("todo_fixture0001", seen_ok1, result_kind="validated_completion"),
+    )
+    assert res_ok1["ok"] is True
+    assert res_ok1["semantic_unit_fold"]["operator"] == "FoldToReceipt"
+    assert res_ok1["semantic_unit_fold"]["verifier_gate"]["action"] == "FoldToReceipt"
+    assert res_ok1["semantic_unit_fold"]["verifier_gate"]["receipt_ref"] == base_refs["receipt_ref"]
+    assert len(obs_spawns) == 1
+
+    added_ok = add_goal_todo(
+        registry_path=reg_ok,
+        runtime_root_arg=str(rt_ok),
+        goal_id="loopx-turn-fixture",
+        role="agent",
+        text="Downstream todo after BYOC verified fold.",
+        priority="P1",
+    )
+    todo2_ok = str(added_ok["todo"]["todo_id"])
+    complete_goal_todo(
+        registry_path=reg_ok,
+        runtime_root_arg=str(rt_ok),
+        goal_id="loopx-turn-fixture",
+        todo_id="todo_fixture0001",
+        agent_id="codex-fixture",
+        evidence="BYOC verified.",
+    )
+    seen_ok2: list[dict] = []
+    res_ok2 = run_loopx_turn_once(
+        _plan_turn(route_ok, "turn-vt-ok-2"),
+        project=proj_ok,
+        runtime_root=rt_ok,
+        goal_id="loopx-turn-fixture",
+        timeout_seconds=10.0,
+        execute=True,
+        semantic_unit_fold={
+            "enabled": True,
+            "todo_id": todo2_ok,
+            "context_epoch": "epoch-vt-real-1",
+            "parent_prefix": shared_prefix,
+            "exploratory_context": [
+                {"todo_id": "todo_fixture0001", "step": 1, "output": bloat_suffix},
+                {"todo_id": todo2_ok, "step": 0, "output": "fresh todo2 note"},
+            ],
+            "min_net_savings_tokens": 64,
+            "verifier_gate": {"enabled": True},
+        },
+        **_completion_callbacks(todo2_ok, seen_ok2, result_kind="validated_progress"),
+    )
+    assert res_ok2["ok"] is True
+    delivered2 = seen_ok2[0]
+    assert delivered2["semantic_unit_fold"]["operator"] == "FoldToReceipt"
+    assert delivered2["semantic_unit_fold"]["verifier_gate"]["action"] == "FoldToReceipt"
+    prompt2 = codex_cli_prompt(delivered2)
+    assert "verifier_receipt_ref: verifier:byoc:receipt:real1" in prompt2
+    assert "VT_NEXT_OBS=verified" in prompt2
+    assert bloat_suffix not in prompt2
+    assert private_order not in prompt2
+    assert configured_store not in prompt2
+    assert private_order not in json.dumps(delivered2["semantic_unit_fold"])
+    assert configured_store not in json.dumps(delivered2["semantic_unit_fold"])

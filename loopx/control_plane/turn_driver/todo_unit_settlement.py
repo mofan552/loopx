@@ -509,6 +509,8 @@ def _apply_fold_to_next_request(
                 else f"Todo semantic-unit fold kept raw context ({reason})."
             ),
         }
+        if isinstance(latest_fold.get("verifier_gate"), Mapping):
+            keep_payload["verifier_gate"] = _as_dict(latest_fold.get("verifier_gate"))
         if isinstance(gate_audit, Mapping):
             _apply_prompt_gate_audit_fields(keep_payload, gate_audit, include_delivered_metrics=False)
         updated = dict(request)
@@ -519,6 +521,11 @@ def _apply_fold_to_next_request(
         return keep_raw(conflict_reason)
     if latest_fold.get("operator") != "FoldToReceipt":
         return keep_raw(str(latest_fold.get("fallback_reason") or "fold_not_committed"))
+    raw_req_vg = fold_cfg.get("verifier_gate")
+    if raw_req_vg is True or (isinstance(raw_req_vg, Mapping) and raw_req_vg.get("enabled") is True):
+        committed_vg = latest_fold.get("verifier_gate")
+        if not (isinstance(committed_vg, Mapping) and committed_vg.get("action") == "FoldToReceipt"):
+            return keep_raw("missing_verifier_receipt")
     if latest_fold.get("context_epoch") != context_epoch:
         return keep_raw("context_epoch_mismatch")
     live_prefix = compute_turn_parent_prefix_digest(
@@ -571,6 +578,8 @@ def _apply_fold_to_next_request(
         "receipt_sha256": latest_fold.get("receipt_sha256"),
         "replayed": True,
     }
+    if isinstance(latest_fold.get("verifier_gate"), Mapping):
+        projected_fold["verifier_gate"] = _as_dict(latest_fold.get("verifier_gate"))
     candidate["semantic_unit_fold"] = projected_fold
 
     encoding_name = str(fold_cfg.get("tokenizer_encoding") or DEFAULT_TOKENIZER_ENCODING)
@@ -867,6 +876,7 @@ def _build_settlement_fold_request(
     )
     fold_eval_req: dict[str, object] = {
         **dict(fold_cfg),
+        "goal_id": goal_id,
         "todo_id": todo_id,
         "turn_instance_id": turn_instance_id,
         "prefix_digest": prefix_digest,

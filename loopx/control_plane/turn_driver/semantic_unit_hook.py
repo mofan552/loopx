@@ -80,9 +80,32 @@ def _run_semantic_unit_obs_command(
         return obs, False
     cmd = obs.get("prefetch_command") if obs.get("prefetch_command") is not None else obs.get("command")
     receipt = fold_cfg.get("completion_receipt")
+    raw_vg = fold_cfg.get("verifier_gate")
+    vg_pre_ok = True
+    if raw_vg is True:
+        vg_pre_ok = False
+    elif isinstance(raw_vg, Mapping) and raw_vg.get("enabled") is True:
+        has_verifier_source = any(
+            raw_vg.get(key) is not None
+            for key in ("receipt", "external_provider_result", "extension_run_receipt")
+        )
+        receipt_obligations = (
+            _as_str_list(receipt.get("open_obligations"))
+            if isinstance(receipt, Mapping)
+            else []
+        )
+        cfg_obligations = _as_str_list(fold_cfg.get("open_obligations"))
+        vg_req = raw_vg.get("request") if isinstance(raw_vg.get("request"), Mapping) else raw_vg
+        vg_pre_ok = (
+            has_verifier_source
+            and not receipt_obligations
+            and not cfg_obligations
+            and vg_req.get("open_obligations") is False
+        )
     pre_valid = (
         cmd is not None
         and quiescent_boundary
+        and vg_pre_ok
         and isinstance(anchor, Mapping)
         and anchor.get("todo_id") == todo_id
         and anchor.get("turn_instance_id") == turn_instance_id
@@ -254,6 +277,15 @@ def _evaluate_semantic_unit_fold(
 
     replacement_tokens = _opt_int(fold_req.get("replacement_tokens"))
     raw_receipt = fold_req.get("completion_receipt")
+    raw_goal_id = fold_req.get("goal_id")
+    goal_id = raw_goal_id if isinstance(raw_goal_id, str) and raw_goal_id.strip() else None
+    raw_verifier_gate = fold_req.get("verifier_gate")
+    verifier_gate: Mapping[str, object] | bool | None = (
+        raw_verifier_gate
+        if isinstance(raw_verifier_gate, (Mapping, bool))
+        else None
+    )
+
     def call_fold(
         *,
         rep_tokens: int | None,
@@ -284,6 +316,8 @@ def _evaluate_semantic_unit_fold(
             quiescent_boundary=quiescent,
             failure_facts=_as_str_list(fold_req.get("failure_facts")),
             open_obligations=_as_str_list(fold_req.get("open_obligations")),
+            goal_id=goal_id,
+            verifier_gate=verifier_gate,
         )
 
     if replacement_tokens is None and baseline_tokens is not None and tokenizer_meta is not None:
