@@ -929,6 +929,29 @@ test("progressiveContextPlan handles agent_review basis_digest, defers large man
     "/interaction_contract/agent_channel/work_context/sources/0/content/unfinished_delegations/incoming_count",
   ));
 
+  // A standalone reader receives the already projected agenda and its supporting index.
+  const agendaPath = "/interaction_contract/agent_channel/work_context/sources/0/content/unfinished_delegations";
+  const {items: _items, ...agendaSummary} = managerSource.content.unfinished_delegations;
+  const compactSource = {...managerSource, content: {...managerSource.content,
+    unfinished_delegations: {...agendaSummary, supporting_material_pointer: agendaPath}}};
+  const deferredCapture = {
+    ...payload,
+    interaction_contract: {...payload.interaction_contract, agent_channel: {
+      ...payload.interaction_contract.agent_channel,
+      work_context: {sources: [compactSource, exploreSource]},
+    }},
+    context_details: {instruction: "Read the supporting rows before dependent work.", unread_context_index: {
+      source: {path: "complete.json", sha256: "a".repeat(64)}, coverage_confirmed: false,
+      read_before_dependent_work: true, pointers: [agendaPath + "/items"],
+    }},
+  };
+  const opening = initialContextReadPointers(deferredCapture, ["ok", "goal_id"]);
+  assert.ok(opening.includes(agendaPath + "/incoming_count"));
+  assert.ok(opening.includes(agendaPath + "/supporting_material_pointer"));
+  assert.ok(!opening.includes(agendaPath));
+  deferredCapture.context_details.unread_context_index.pointers = ["/unrelated/items"];
+  assert.ok(initialContextReadPointers(deferredCapture, ["ok", "goal_id"]).includes(agendaPath));
+
   // When selected_todo explicitly requires explore, keep Explore graph history & templates inline.
   const exploreTurn = structuredClone(payload);
   exploreTurn.selected_todo = {todo_id: "todo-active", required_capabilities: ["explore"]};
