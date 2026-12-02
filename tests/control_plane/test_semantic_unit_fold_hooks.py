@@ -1708,3 +1708,160 @@ def test_verifier_gate_blocks_ordinary_receipt_and_accepts_real_byoc_domain_oper
     assert configured_store not in prompt2
     assert private_order not in json.dumps(delivered2["semantic_unit_fold"])
     assert configured_store not in json.dumps(delivered2["semantic_unit_fold"])
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_verifier_gate_blocks_cached_replay_bypass_and_prevents_obs_spawn_on_gate_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """Ensure cached unverified replays cannot bypass verifier_gate and rejected gates skip obs_next_cmd."""
+    from loopx.control_plane.turn_driver import semantic_unit_hook as hook_mod
+
+    if provider == "sqlite":
+        isolate_sqlite_runtime(tmp_path, monkeypatch)
+
+    configured_store = "postgresql:0123456789abcdef0123456789abcdef"
+    failed_provider = _run_byoc_operator_subprocess(
+        {"order": "order-obs-reject", "requested": 20, "reserved": 10, "store_identity": configured_store},
+        configured_store=configured_store,
+    )
+    passed_provider = _run_byoc_operator_subprocess(
+        {"order": "order-obs-pass", "requested": 4, "reserved": 10, "store_identity": configured_store},
+        configured_store=configured_store,
+    )
+    acceptance_digest = "d" * 64
+    base_refs = {
+        "receipt_ref": "verifier:byoc:receipt:obs1",
+        "oracle_evidence_ref": "verifier:byoc:oracle:obs1",
+        "source_ref": "capture:byoc:raw:obs1",
+        "summary_ref": "capture:byoc:summary:obs1",
+        "counterexample_ref": "verifier:byoc:counterexample:obs1",
+    }
+
+    obs_spawns: list[list[str]] = []
+    orig_exec = hook_mod.run_bounded_prefetch_subprocess
+
+    def spy_exec(argv: list[str], *, timeout_ms: int, max_output_bytes: int, cwd: str | None = None) -> Mapping[str, object]:
+        obs_spawns.append(list(argv))
+        return orig_exec(argv, timeout_ms=timeout_ms, max_output_bytes=max_output_bytes, cwd=cwd)
+
+    monkeypatch.setattr(hook_mod, "run_bounded_prefetch_subprocess", spy_exec)
+
+    next_obs = tmp_path / f"vt-reject-obs-{provider}.txt"
+    next_obs.write_text("SHOULD_NOT_SPAWN=1\n", encoding="utf-8")
+    bloat_suffix = "verbose exploratory reasoning trace for obs precheck " * 260
+    shared_prefix = {"goal_policy": "preserve Q across obs precheck"}
+
+    # 1. Failed BYOC allocation AND overlap="high" MUST NOT spawn obs_next_cmd.
+    for variant_name, candidate_sha, overlap_val, ext_res, expected_reason in (
+        ("failed_byoc", str(failed_provider["candidate_sha"]), "low", failed_provider, "verifier_verdict_failed"),
+        ("high_overlap", str(passed_provider["candidate_sha"]), "high", passed_provider, "verifier_overlap_not_low"),
+    ):
+        proj, rt, reg = _write_live_fixture(tmp_path / f"{variant_name}-{provider}", provider=provider)
+        route = ["--registry", str(reg), "--runtime-root", str(rt)]
+        seen: list[dict] = []
+        res = run_loopx_turn_once(
+            _plan_turn(route, f"turn-obs-{variant_name}"),
+            project=proj,
+            runtime_root=rt,
+            goal_id="loopx-turn-fixture",
+            timeout_seconds=10.0,
+            execute=True,
+            semantic_unit_fold={
+                "enabled": True,
+                "todo_id": "todo_fixture0001",
+                "context_epoch": "epoch-vt-obs-1",
+                "parent_prefix": shared_prefix,
+                "exploratory_context": [{"todo_id": "todo_fixture0001", "step": 1, "output": bloat_suffix}],
+                "baseline_text": bloat_suffix,
+                "obs_next_cmd": {"command": ["cat", str(next_obs)], "max_output_bytes": 4096},
+                "verifier_gate": {
+                    "enabled": True,
+                    "identity": {
+                        "goal_id": "loopx-turn-fixture",
+                        "todo_id": "todo_fixture0001",
+                        "parent_epoch_ref": "epoch-vt-obs-1",
+                        "child_scope_ref": f"scope:{variant_name}",
+                        "candidate_sha": candidate_sha,
+                        "acceptance_digest": acceptance_digest,
+                        "verifier_version": "loopx-byoc-operator-example:0.1.0",
+                    },
+                    "overlap": overlap_val,
+                    "open_obligations": False,
+                    "evidence_refs": base_refs,
+                    "external_provider_result": ext_res,
+                },
+            },
+            **_completion_callbacks("todo_fixture0001", seen, result_kind="validated_completion"),
+        )
+        assert res["ok"] is True
+        assert res["semantic_unit_fold"]["operator"] == "KeepRaw"
+        assert res["semantic_unit_fold"]["fallback_reason"] == expected_reason
+        assert obs_spawns == [], f"{variant_name} must not spawn obs_next_cmd"
+
+    # 2. Cached unverified FoldToReceipt in codex_context must NOT be replayed when verifier_gate is enabled.
+    ctx_dir = tmp_path / f"codex-replay-guard-{provider}"
+    ctx_dir.mkdir(mode=0o700)
+    prefix_digest = "7" * 64
+    source_ref = _write_source_file(tmp_path / f"replay-guard-{provider}.json", '{"status":"ok"}\n')
+    codex_context._save(
+        ctx_dir,
+        {"session_id": "s-rg", "cwd": str(tmp_path), "context_epoch": "epoch-rg-1"},
+    )
+    codex_context.codex_context_hook(
+        str(ctx_dir),
+        {
+            "session_id": "s-rg",
+            "cwd": str(tmp_path),
+            "hook_event_name": "PostToolUse",
+            "semantic_unit_anchor": {
+                "todo_id": "todo_rg_1",
+                "turn_instance_id": "turn_rg_1",
+                "anchor_step_index": 2,
+                "anchor_surface_seq": 5,
+                "prefix_digest": prefix_digest,
+            },
+        },
+    )
+    base_fold = {
+        "enabled": True,
+        "todo_id": "todo_rg_1",
+        "turn_instance_id": "turn_rg_1",
+        "prefix_digest": prefix_digest,
+        "now_step_index": 8,
+        "now_surface_seq": 16,
+        "baseline_text": bloat_suffix,
+        "completion_receipt": {
+            "todo_id": "todo_rg_1",
+            "completion_receipt_id": "cqr_rg_1",
+            "exit_code": 0,
+            "sha256": "8" * 64,
+            "failure_facts": [],
+            "open_obligations": [],
+            "source_ref": source_ref,
+        },
+    }
+    first_out = codex_context.codex_context_hook(
+        str(ctx_dir),
+        {
+            "session_id": "s-rg",
+            "cwd": str(tmp_path),
+            "hook_event_name": "PostToolUse",
+            "semantic_unit_fold": base_fold,
+        },
+    )
+    assert first_out["hookSpecificOutput"]["semanticUnitFold"]["operator"] == "FoldToReceipt"
+
+    gated_replay = codex_context.codex_context_hook(
+        str(ctx_dir),
+        {
+            "session_id": "s-rg",
+            "cwd": str(tmp_path),
+            "hook_event_name": "PreCompact",
+            "semantic_unit_fold": {**base_fold, "verifier_gate": {"enabled": True}},
+        },
+    )
+    gated_fold = gated_replay["hookSpecificOutput"]["semanticUnitFold"]
+    assert gated_fold["operator"] == "KeepRaw"
+    assert gated_fold["fallback_reason"] == "missing_verifier_receipt"
+    assert gated_fold["replayed"] is False

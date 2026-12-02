@@ -528,7 +528,10 @@ export function evaluateSemanticUnitVerifierGate(
   let evidenceMap = parseEvidenceMap(gate.evidence_records ?? gate.evidence);
   let normalizationReason: string | null = null;
 
-  if (gate.external_provider_result !== undefined || gate.extension_run_receipt !== undefined) {
+  if (
+    (gate.external_provider_result !== undefined && gate.external_provider_result !== null)
+    || (gate.extension_run_receipt !== undefined && gate.extension_run_receipt !== null)
+  ) {
     const normalized = normalizeExternalVerifierScopeReceipt({
       identity: (rawReq.identity ?? null) as JsonObject,
       provider_result: (gate.external_provider_result ?? gate.extension_run_receipt ?? null) as JsonObject,
@@ -542,16 +545,16 @@ export function evaluateSemanticUnitVerifierGate(
     for (const [key, value] of normalizedEvidence.entries()) {
       if (!evidenceMap.has(key)) evidenceMap.set(key, value);
     }
-  } else if (gate.receipt !== undefined) {
+  } else if (gate.receipt !== undefined && gate.receipt !== null) {
     receipt = parseDirectVerifierReceipt(gate.receipt);
   }
 
   if (identity === null) {
     const missingAll =
-      rawReq.identity === undefined
+      (rawReq.identity === undefined || rawReq.identity === null)
       && receipt === undefined
-      && gate.external_provider_result === undefined
-      && gate.extension_run_receipt === undefined;
+      && (gate.external_provider_result === undefined || gate.external_provider_result === null)
+      && (gate.extension_run_receipt === undefined || gate.extension_run_receipt === null);
     const reason = missingAll ? "missing_verifier_receipt" : "invalid_verifier_scope_identity";
     const rec: VerifiedCloseRecommendation = { action: "KeepRaw" };
     return {

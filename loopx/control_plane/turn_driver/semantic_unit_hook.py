@@ -14,6 +14,7 @@ from ...hosts.codex_capabilities import (
 from ..effect_runtime import EffectRuntimeRejected, EffectRuntimeRemoteError, EffectRuntimeStartupError
 from ..quota.turn_envelope import (
     build_semantic_unit_fold_swap,
+    evaluate_semantic_unit_verifier_gate,
     plan_stage_then_swap_prefetch,
     record_semantic_unit_anchor,
 )
@@ -80,32 +81,9 @@ def _run_semantic_unit_obs_command(
         return obs, False
     cmd = obs.get("prefetch_command") if obs.get("prefetch_command") is not None else obs.get("command")
     receipt = fold_cfg.get("completion_receipt")
-    raw_vg = fold_cfg.get("verifier_gate")
-    vg_pre_ok = True
-    if raw_vg is True:
-        vg_pre_ok = False
-    elif isinstance(raw_vg, Mapping) and raw_vg.get("enabled") is True:
-        has_verifier_source = any(
-            raw_vg.get(key) is not None
-            for key in ("receipt", "external_provider_result", "extension_run_receipt")
-        )
-        receipt_obligations = (
-            _as_str_list(receipt.get("open_obligations"))
-            if isinstance(receipt, Mapping)
-            else []
-        )
-        cfg_obligations = _as_str_list(fold_cfg.get("open_obligations"))
-        vg_req = raw_vg.get("request") if isinstance(raw_vg.get("request"), Mapping) else raw_vg
-        vg_pre_ok = (
-            has_verifier_source
-            and not receipt_obligations
-            and not cfg_obligations
-            and vg_req.get("open_obligations") is False
-        )
     pre_valid = (
         cmd is not None
         and quiescent_boundary
-        and vg_pre_ok
         and isinstance(anchor, Mapping)
         and anchor.get("todo_id") == todo_id
         and anchor.get("turn_instance_id") == turn_instance_id
@@ -117,6 +95,24 @@ def _run_semantic_unit_obs_command(
     )
     if not pre_valid:
         return obs, False
+    raw_vg = fold_cfg.get("verifier_gate")
+    if raw_vg is True or (isinstance(raw_vg, Mapping) and raw_vg.get("enabled") is True):
+        receipt_obligations = _as_str_list(receipt.get("open_obligations")) if isinstance(receipt, Mapping) else []
+        cfg_obligations = _as_str_list(fold_cfg.get("open_obligations"))
+        raw_goal_id = fold_cfg.get("goal_id") or (anchor.get("goal_id") if isinstance(anchor, Mapping) else None)
+        goal_id = raw_goal_id.strip() if isinstance(raw_goal_id, str) and raw_goal_id.strip() else None
+        try:
+            gate_eval = evaluate_semantic_unit_verifier_gate(
+                verifier_gate=raw_vg,
+                todo_id=todo_id,
+                context_epoch=context_epoch,
+                goal_id=goal_id,
+                has_open_obligations=bool(receipt_obligations or cfg_obligations),
+            )
+            if not gate_eval.get("passed"):
+                return obs, False
+        except (EffectRuntimeRejected, EffectRuntimeRemoteError, EffectRuntimeStartupError, ValueError, TypeError):
+            return obs, False
     safety = plan_stage_then_swap_prefetch(
         epoch_prefetch={
             "enabled": True,
@@ -205,16 +201,47 @@ def _record_semantic_unit_anchor_if_present(
     return recorded
 
 
+def _extract_expected_verifier_receipt_ref(raw_vg: Mapping[str, object]) -> str | None:
+    for candidate in (raw_vg.get("request"), raw_vg.get("evidence_refs"), raw_vg):
+        if isinstance(candidate, Mapping):
+            ref = candidate.get("receipt_ref")
+            if isinstance(ref, str) and ref.strip():
+                return ref.strip()
+    return None
+
+
+def replayed_fold_satisfies_verifier_gate(
+    cached_fold: Mapping[str, object],
+    fold_req: Mapping[str, object],
+) -> bool:
+    """Return False when an enabled verifier_gate invalidates an unverified cached replay."""
+    raw_vg = fold_req.get("verifier_gate")
+    if raw_vg is not True and not (isinstance(raw_vg, Mapping) and raw_vg.get("enabled") is True):
+        return True
+    cached_vg = cached_fold.get("verifier_gate")
+    if not isinstance(cached_vg, Mapping) or cached_vg.get("action") != "FoldToReceipt":
+        return False
+    if isinstance(raw_vg, Mapping):
+        expected_ref = _extract_expected_verifier_receipt_ref(raw_vg)
+        if expected_ref is not None and cached_vg.get("receipt_ref") != expected_ref:
+            return False
+    return True
+
+
 def _lookup_replayed_fold(
     state: Mapping[str, object],
     updated: Mapping[str, object],
     replay_key: str | None,
+    fold_req: Mapping[str, object] | None = None,
 ) -> dict[str, object] | None:
     if not replay_key:
         return None
     for container in (updated.get("semantic_unit_folds"), state.get("semantic_unit_folds")):
         if isinstance(container, Mapping) and isinstance(container.get(replay_key), Mapping):
-            return {**_as_object_dict(container[replay_key]), "replayed": True, "executed": False}
+            cached = container[replay_key]
+            if fold_req is not None and not replayed_fold_satisfies_verifier_gate(cached, fold_req):
+                return None
+            return {**_as_object_dict(cached), "replayed": True, "executed": False}
     return None
 
 
@@ -364,7 +391,7 @@ def apply_codex_context_semantic_unit_hook(
     context_epoch = str(fold_req.get("context_epoch") or updated.get("context_epoch") or state.get("context_epoch") or "")
     todo_id = str(fold_req.get("todo_id") or "")
     replay_key = _semantic_unit_fold_replay_key(fold_req, context_epoch)
-    replayed = _lookup_replayed_fold(state, updated, replay_key)
+    replayed = _lookup_replayed_fold(state, updated, replay_key, fold_req=fold_req)
     if replayed is not None:
         return _format_semantic_unit_hook_output(hook_name, replayed, anchor=recorded_anchor)
     quiescent = (

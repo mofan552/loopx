@@ -1405,8 +1405,20 @@ export function buildSemanticUnitFoldSwap(rawRequest: JsonObject): JsonObject {
   const turn_instance_id = requireNonEmptyString(rawRequest.turn_instance_id, "turn_instance_id");
   const context_epoch = requireNonEmptyString(rawRequest.context_epoch, "context_epoch");
   const rawReceipt = jsonObject(rawRequest.completion_receipt);
-  const receiptFailureFacts = cleanTextList(rawReceipt?.failure_facts ?? rawRequest.failure_facts, 32);
-  const receiptOpenObligations = cleanTextList(rawReceipt?.open_obligations ?? rawRequest.open_obligations, 64);
+  const receiptFailureFacts = cleanTextList(
+    [
+      ...cleanTextList(rawReceipt?.failure_facts, 32),
+      ...cleanTextList(rawRequest.failure_facts, 32),
+    ],
+    32,
+  );
+  const receiptOpenObligations = cleanTextList(
+    [
+      ...cleanTextList(rawReceipt?.open_obligations, 64),
+      ...cleanTextList(rawRequest.open_obligations, 64),
+    ],
+    64,
+  );
 
   const minSavingsTokens =
     optionalInt(rawRequest.min_net_savings_tokens, "min_net_savings_tokens", 1, 1_000_000)
